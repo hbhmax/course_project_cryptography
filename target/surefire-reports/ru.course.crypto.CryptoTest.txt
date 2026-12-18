@@ -1,4 +1,4 @@
 -------------------------------------------------------------------------------
 Test set: ru.course.crypto.CryptoTest
 -------------------------------------------------------------------------------
-Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.103 s -- in ru.course.crypto.CryptoTest
+Tests run: 6, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.086 s -- in ru.course.crypto.CryptoTest

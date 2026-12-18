@@ -1,0 +1,4 @@
+target/
+vault-data/
+*.iml
+.idea/
