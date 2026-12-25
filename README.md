@@ -90,8 +90,6 @@ java -cp "target/classes:target/dependency/*" ru.course.client.VaultClient
 | MAC-ключ | SHA-256(userKey \|\| `"vault-integrity"`) |
 | Пароли | PBKDF2-HMAC-SHA-256, 210 000 итераций, случайная соль 16 байт |
 
-Это **учебный прототип**, не production-сервис.
-
 ## Структура проекта
 
 ```
