@@ -1,6 +1,6 @@
 package ru.course.crypto;
 
-/** Самостоятельная реализация RC5-32/12/16 (32-битное слово, 12 раундов, ключ 16 байт). */
+/** Реализация RC5-32/12/16 (32-битное слово, 12 раундов, ключ 16 байт). */
 public final class RC5 implements BlockCipher {
     private static final long MASK = 0xffff_ffffL;
     private static final long P = 0xB7E15163L, Q = 0x9E3779B9L;
