@@ -4,8 +4,6 @@
 
 Собственные реализации **Camellia-128** и **RC5-32/12/16**, REST-сервер и графический Swing-клиент.
 
-Разработка на Python **не допускается** — проект выполнен на **Java 17+**.
-
 ## Возможности
 
 - Регистрация / авторизация (пароли хранятся как PBKDF2-HMAC-SHA-256, 210 000 итераций)
@@ -56,8 +54,6 @@ java -cp "target/classes:target/dependency/*" ru.course.server.VaultServer 8080 
 java -cp "target/classes:target/dependency/*" ru.course.client.VaultClient
 ```
 
-На Windows в classpath вместо `:` используется `;`.
-
 ## Использование
 
 1. Запустите сервер и клиент.
@@ -89,8 +85,6 @@ java -cp "target/classes:target/dependency/*" ru.course.client.VaultClient
 | Целостность | Encrypt-then-MAC, HMAC-SHA-256 |
 | MAC-ключ | SHA-256(userKey \|\| `"vault-integrity"`) |
 | Пароли | PBKDF2-HMAC-SHA-256, 210 000 итераций, случайная соль 16 байт |
-
-Это **учебный прототип**, не production-сервис.
 
 ## Структура проекта
 
