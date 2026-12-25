@@ -4,8 +4,6 @@
 
 Собственные реализации **Camellia-128** и **RC5-32/12/16**, REST-сервер и графический Swing-клиент.
 
-Разработка на Python **не допускается** — проект выполнен на **Java 17+**.
-
 ## Возможности
 
 - Регистрация / авторизация (пароли хранятся как PBKDF2-HMAC-SHA-256, 210 000 итераций)
@@ -55,8 +53,6 @@ mvn -q dependency:copy-dependencies -DincludeScope=compile
 java -cp "target/classes:target/dependency/*" ru.course.server.VaultServer 8080 vault-data
 java -cp "target/classes:target/dependency/*" ru.course.client.VaultClient
 ```
-
-На Windows в classpath вместо `:` используется `;`.
 
 ## Использование
 
