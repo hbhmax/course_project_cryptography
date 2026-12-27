@@ -9,13 +9,16 @@ import javax.swing.plaf.basic.BasicComboBoxUI;
 import javax.swing.table.*;
 import java.awt.*;
 import java.awt.event.*;
+import java.io.*;
 import java.net.URI;
 import java.net.http.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
-import java.util.Base64;
-import java.util.HexFormat;
-import java.util.concurrent.CompletableFuture;
+import java.time.Duration;
+import java.util.*;
+import java.util.List;
+import java.util.concurrent.*;
+import java.util.function.Consumer;
 
 /**
  * Графический клиент: экран входа/регистрации → после авторизации хранилище.
@@ -40,6 +43,7 @@ public final class VaultClient extends JFrame {
 
     private final HttpClient http = HttpClient.newBuilder()
             .version(HttpClient.Version.HTTP_1_1)
+            .connectTimeout(java.time.Duration.ofSeconds(10))
             .build();
 
     private final CardLayout cards = new CardLayout();
@@ -62,13 +66,35 @@ public final class VaultClient extends JFrame {
     private final JLabel statusLabel = new JLabel(" ");
     private final JLabel userLabel = new JLabel(" ");
 
+    private final JProgressBar progressBar = new JProgressBar(0, 100);
+    private final JButton cancelButton = dangerButton("Отменить");
+    private final JPanel progressPanel = new JPanel(new BorderLayout(8, 0));
+    private final JButton uploadBtn = accentButton("Загрузить файл");
+    private final JButton downloadBtn = accentButton("Скачать и расшифровать");
+    private final javax.swing.Timer autoRefresh = new javax.swing.Timer(3000, e -> refresh(true));
+    private final ExecutorService workers = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "vault-worker");
+        t.setDaemon(true);
+        return t;
+    });
+
+    private volatile Transfer transfer; // текущая передача (не более одной)
+    private int session;                // меняется при входе и выходе; старые ответы игнорируются
+    private boolean refreshing;
+    private boolean connectionLost;
+
     private String token;
     private String currentLogin;
     private String serverBase = "http://localhost:8080";
 
     public VaultClient() {
         super("Защищённое файловое хранилище · вариант 5 (Camellia + RC5)");
-        setDefaultCloseOperation(EXIT_ON_CLOSE);
+        setDefaultCloseOperation(DO_NOTHING_ON_CLOSE);
+        addWindowListener(new WindowAdapter() {
+            @Override public void windowClosing(WindowEvent e) { doExit(); }
+        });
+        // аварийное завершение процесса: убрать временные файлы
+        Runtime.getRuntime().addShutdownHook(new Thread(this::abortTransfer));
         setMinimumSize(new Dimension(480, 520));
         setSize(520, 560);
         setLocationRelativeTo(null);
@@ -205,7 +231,7 @@ public final class VaultClient extends JFrame {
         userLabel.setFont(userLabel.getFont().deriveFont(Font.BOLD, 13f));
         JButton logoutBtn = secondaryButton("Выйти");
         logoutBtn.setPreferredSize(new Dimension(100, 32));
-        logoutBtn.addActionListener(e -> doLogout());
+        logoutBtn.addActionListener(e -> requestLogout());
         rightTop.add(userLabel);
         rightTop.add(logoutBtn);
         top.add(rightTop, BorderLayout.EAST);
@@ -229,14 +255,12 @@ public final class VaultClient extends JFrame {
         ac.gridy = 1;
         ac.fill = GridBagConstraints.HORIZONTAL;
         ac.weightx = 1;
-        JButton uploadBtn = accentButton("Загрузить файл");
-        JButton downloadBtn = accentButton("Скачать и расшифровать");
         JButton deleteBtn = dangerButton("Удалить");
         JButton refreshBtn = secondaryButton("Обновить список");
         uploadBtn.addActionListener(e -> doUpload());
         downloadBtn.addActionListener(e -> doDownload());
         deleteBtn.addActionListener(e -> doDelete());
-        refreshBtn.addActionListener(e -> doRefresh());
+        refreshBtn.addActionListener(e -> refresh(false));
         ac.gridx = 0; actions.add(uploadBtn, ac);
         ac.gridx = 1; actions.add(downloadBtn, ac);
         ac.gridx = 2; actions.add(deleteBtn, ac);
@@ -278,7 +302,19 @@ public final class VaultClient extends JFrame {
         tip.setForeground(C_BTN_BORDER);
         tip.setFont(tip.getFont().deriveFont(11f));
         footer.add(tip, BorderLayout.EAST);
-        page.add(footer, BorderLayout.SOUTH);
+        progressBar.setStringPainted(true);
+        progressBar.setBackground(C_INPUT_BG);
+        progressBar.setForeground(C_ACCENT);
+        cancelButton.addActionListener(e -> cancelTransfer());
+        progressPanel.setOpaque(false);
+        progressPanel.add(progressBar, BorderLayout.CENTER);
+        progressPanel.add(cancelButton, BorderLayout.EAST);
+        progressPanel.setVisible(false);
+        JPanel south = new JPanel(new BorderLayout(0, 6));
+        south.setOpaque(false);
+        south.add(progressPanel, BorderLayout.NORTH);
+        south.add(footer, BorderLayout.SOUTH);
+        page.add(south, BorderLayout.SOUTH);
 
         return page;
     }
@@ -301,23 +337,30 @@ public final class VaultClient extends JFrame {
     }
 
     private void doLogin() {
+        if (token != null) return;
         serverBase = loginServerField.getText().trim().replaceAll("/$", "");
         JsonObject body = credentials();
+        String login = loginField.getText().trim();
         setLoginStatus("Вход…", false, false);
         requestJson("/api/login", "POST", body)
-                .thenAccept(o -> {
+                .thenAccept(o -> SwingUtilities.invokeLater(() -> {
+                    if (token != null) return; // повторное нажатие «Войти»
                     if (o.has("token")) {
                         token = o.get("token").getAsString();
-                        currentLogin = loginField.getText().trim();
-                        SwingUtilities.invokeLater(this::enterVault);
+                        currentLogin = login;
+                        enterVault();
                     } else {
                         String err = o.has("error") ? o.get("error").getAsString() : "Ошибка входа";
                         setLoginStatus(err, true, false);
                     }
-                });
+                }));
     }
 
     private void enterVault() {
+        session++;
+        refreshing = false;
+        connectionLost = false;
+        tableModel.setRowCount(0);
         userLabel.setText("●  " + currentLogin);
         setLoginStatus(" ", false, false);
         // enlarge window for vault
@@ -326,20 +369,47 @@ public final class VaultClient extends JFrame {
         setLocationRelativeTo(null);
         cards.show(root, "vault");
         setStatusInfo("Добро пожаловать, " + currentLogin);
-        doRefresh();
+        refresh(false);
+        autoRefresh.start();
     }
 
-    private void doLogout() {
+    private void requestLogout() {
+        if (transfer != null && !confirm("Идёт передача файла. Прервать её и выйти?")) return;
+        doLogout("Вы вышли из системы", false);
+    }
+
+    private void doLogout(String message, boolean error) {
+        session++;
+        autoRefresh.stop();
+        abortTransfer();
+        showProgress(false);
         token = null;
         currentLogin = null;
         tableModel.setRowCount(0);
         userLabel.setText(" ");
         passwordField.setText("");
-        setLoginStatus("Вы вышли из системы", false, false);
+        setLoginStatus(message, error, false);
         setMinimumSize(new Dimension(480, 520));
         setSize(520, 560);
         setLocationRelativeTo(null);
         cards.show(root, "login");
+    }
+
+    private void sessionExpired() {
+        doLogout("Сессия истекла — войдите снова", true);
+    }
+
+    private void doExit() {
+        if (transfer != null && !confirm("Идёт передача файла. Прервать её и закрыть программу?")) return;
+        autoRefresh.stop();
+        abortTransfer();
+        dispose();
+        System.exit(0);
+    }
+
+    private boolean confirm(String question) {
+        return JOptionPane.showConfirmDialog(this, question, "Подтверждение",
+                JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE) == JOptionPane.YES_OPTION;
     }
 
     private JsonObject credentials() {
@@ -378,178 +448,357 @@ public final class VaultClient extends JFrame {
         });
     }
 
-    private void doRefresh() {
-        if (!ensureAuth()) return;
-        setStatusInfo("Загрузка списка файлов…");
-        HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl() + "/api/files"))
-                .header("Authorization", "Bearer " + token)
-                .GET()
-                .build();
-        http.sendAsync(req, HttpResponse.BodyHandlers.ofString())
-                .thenAccept(r -> {
-                    if (r.statusCode() == 401) {
-                        setStatus("Сессия истекла — войдите снова", false);
-                        SwingUtilities.invokeLater(this::doLogout);
-                        return;
-                    }
-                    if (r.statusCode() != 200) {
-                        setStatus("Не удалось получить список: HTTP " + r.statusCode(), false);
-                        return;
-                    }
-                    try {
-                        JsonArray arr = JsonParser.parseString(r.body()).getAsJsonObject().getAsJsonArray("files");
-                        SwingUtilities.invokeLater(() -> {
-                            tableModel.setRowCount(0);
-                            for (JsonElement el : arr) {
-                                JsonObject f = el.getAsJsonObject();
-                                String absDir = f.has("absoluteDirectory")
-                                        ? f.get("absoluteDirectory").getAsString() : "—";
-                                tableModel.addRow(new Object[]{
-                                        f.get("id").getAsString(),
-                                        f.get("name").getAsString(),
-                                        f.get("algorithm").getAsString(),
-                                        f.get("size").getAsLong(),
-                                        absDir,
-                                        f.get("created").getAsString()
-                                });
-                            }
-                            setStatus("Файлов на сервере: " + arr.size(), true);
-                        });
-                    } catch (Exception ex) {
-                        setStatus("Ошибка разбора ответа: " + ex.getMessage(), false);
-                    }
-                })
-                .exceptionally(ex -> {
-                    setStatus("Сеть: " + rootMessage(ex), false);
-                    return null;
-                });
+    private HttpRequest.Builder authorized(String path) {
+        return HttpRequest.newBuilder(URI.create(baseUrl() + path))
+                .header("Authorization", "Bearer " + token);
     }
 
-    private void doUpload() {
-        if (!ensureAuth()) return;
-        JFileChooser fc = new JFileChooser();
-        fc.setDialogTitle("Выберите файл для шифрования и загрузки");
-        if (fc.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) return;
-        Path path = fc.getSelectedFile().toPath();
-        setStatusInfo("Шифрование и загрузка «" + path.getFileName() + "»…");
+    /** Обновляет список. quiet — фоновое обновление, чтобы видеть изменения из других клиентов. */
+    private void refresh(boolean quiet) {
+        if (token == null || (quiet && refreshing)) return;
+        refreshing = true;
+        int s = session;
+        if (!quiet) setStatusInfo("Загрузка списка файлов…");
+        http.sendAsync(authorized("/api/files").timeout(Duration.ofSeconds(15)).GET().build(),
+                        HttpResponse.BodyHandlers.ofString())
+                .whenComplete((r, ex) -> SwingUtilities.invokeLater(() -> {
+                    if (s != session) return;
+                    refreshing = false;
+                    if (ex != null) {
+                        connectionLost = true;
+                        setStatus("Нет связи с сервером: " + rootMessage(ex), false);
+                    } else if (r.statusCode() == 401) {
+                        sessionExpired();
+                    } else if (r.statusCode() != 200) {
+                        setStatus("Не удалось получить список: HTTP " + r.statusCode(), false);
+                    } else {
+                        try {
+                            int count = fillTable(r.body());
+                            if (!quiet || connectionLost) setStatus("Файлов на сервере: " + count, true);
+                            connectionLost = false;
+                        } catch (Exception e) {
+                            setStatus("Ошибка разбора ответа: " + e.getMessage(), false);
+                        }
+                    }
+                }));
+    }
 
-        CompletableFuture.runAsync(() -> {
-            try {
-                byte[] key = parseKey();
-                String alg = ((String) algorithmBox.getSelectedItem()).toUpperCase();
-                byte[] plain = Files.readAllBytes(path);
-                byte[] encrypted = FileCrypto.encrypt(plain, alg, key);
-                String encodedName = Base64.getUrlEncoder().withoutPadding()
-                        .encodeToString(path.getFileName().toString().getBytes(StandardCharsets.UTF_8));
-
-                HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl() + "/api/files"))
-                        .header("Authorization", "Bearer " + token)
-                        .header("X-Filename", encodedName)
-                        .header("X-Algorithm", alg)
-                        .header("Content-Type", "application/octet-stream")
-                        .POST(HttpRequest.BodyPublishers.ofByteArray(encrypted))
-                        .build();
-
-                http.sendAsync(req, HttpResponse.BodyHandlers.ofString())
-                        .thenAccept(r -> {
-                            if (r.statusCode() == 201) {
-                                setStatus("Файл загружен (зашифрован на клиенте)", true);
-                                doRefresh();
-                            } else {
-                                setStatus("Ошибка загрузки: HTTP " + r.statusCode(), false);
-                                notifyUser("Загрузка", r.body(), false);
-                            }
-                        })
-                        .exceptionally(ex -> {
-                            setStatus("Сеть: " + rootMessage(ex), false);
-                            return null;
-                        });
-            } catch (Exception ex) {
-                setStatus("Ошибка шифрования: " + ex.getMessage(), false);
-                notifyUser("Ошибка шифрования", ex.getMessage(), false);
+    private int fillTable(String json) {
+        JsonArray arr = JsonParser.parseString(json).getAsJsonObject().getAsJsonArray("files");
+        List<Object[]> rows = new ArrayList<>();
+        for (JsonElement el : arr) {
+            JsonObject f = el.getAsJsonObject();
+            rows.add(new Object[]{
+                    f.get("id").getAsString(),
+                    f.get("name").getAsString(),
+                    f.get("algorithm").getAsString(),
+                    f.get("size").getAsLong(),
+                    f.has("absoluteDirectory") ? f.get("absoluteDirectory").getAsString() : "—",
+                    f.get("created").getAsString()
+            });
+        }
+        rows.sort(Comparator.comparing(row -> (String) row[5]));
+        boolean same = rows.size() == tableModel.getRowCount();
+        for (int i = 0; same && i < rows.size(); i++) {
+            same = rows.get(i)[0].equals(tableModel.getValueAt(i, 0));
+        }
+        if (same) return rows.size();
+        String selected = table.getSelectedRow() < 0 ? null
+                : (String) tableModel.getValueAt(table.getSelectedRow(), 0);
+        tableModel.setRowCount(0);
+        for (Object[] row : rows) {
+            tableModel.addRow(row);
+            if (row[0].equals(selected)) {
+                int i = tableModel.getRowCount() - 1;
+                table.setRowSelectionInterval(i, i);
             }
+        }
+        return rows.size();
+    }
+
+    /* ===================== Передача файлов ===================== */
+
+    /** Состояние одной загрузки или скачивания: отмена, прогресс, временные файлы. */
+    private final class Transfer {
+        final int session = VaultClient.this.session;
+        final List<Path> temps = new CopyOnWriteArrayList<>();
+        final CountDownLatch finished = new CountDownLatch(1);
+        volatile boolean cancelled;
+        volatile CompletableFuture<?> request;
+        volatile InputStream response;
+        private String shown = "";
+
+        void check() {
+            if (cancelled) throw new CancellationException();
+        }
+
+        void progress(String stage, long done, long total) {
+            check();
+            int percent = total <= 0 ? 0 : (int) Math.min(100, done * 100 / total);
+            String text = stage + " " + percent + "%";
+            synchronized (this) {
+                if (text.equals(shown)) return;
+                shown = text;
+            }
+            SwingUtilities.invokeLater(() -> {
+                if (transfer != this || cancelled) return;
+                progressBar.setValue(percent);
+                progressBar.setString(text);
+            });
+        }
+
+        void cancel() {
+            cancelled = true;
+            CompletableFuture<?> r = request;
+            if (r != null) r.cancel(true);
+            close(response);
+        }
+
+        void cleanup() {
+            close(response);
+            for (Path p : temps) {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException e) {
+                    p.toFile().deleteOnExit();
+                }
+            }
+        }
+
+        private void close(InputStream in) {
+            try {
+                if (in != null) in.close();
+            } catch (IOException ignored) { }
+        }
+    }
+
+    private Transfer begin(String stage) {
+        Transfer t = new Transfer();
+        transfer = t;
+        progressBar.setValue(0);
+        progressBar.setString(stage);
+        showProgress(true);
+        return t;
+    }
+
+    private void showProgress(boolean active) {
+        progressPanel.setVisible(active);
+        uploadBtn.setEnabled(!active);
+        downloadBtn.setEnabled(!active);
+    }
+
+    private void cancelTransfer() {
+        Transfer t = transfer;
+        if (t == null) return;
+        progressBar.setString("Отмена…");
+        t.cancel();
+    }
+
+    /** Прерывает передачу и ждёт освобождения временных файлов (выход и закрытие окна). */
+    private void abortTransfer() {
+        Transfer t = transfer;
+        if (t == null) return;
+        transfer = null;
+        t.cancel();
+        try {
+            t.finished.await(2, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) { }
+        t.cleanup();
+    }
+
+    private <T> void finish(Transfer t, CompletableFuture<T> work, String title, Consumer<T> onSuccess) {
+        work.whenComplete((result, error) -> {
+            t.cleanup();
+            t.finished.countDown();
+            SwingUtilities.invokeLater(() -> {
+                if (t.session != session) return; // пользователь уже вышел
+                transfer = null;
+                showProgress(false);
+                Throwable cause = error;
+                while (cause instanceof CompletionException && cause.getCause() != null) cause = cause.getCause();
+                if (error == null) {
+                    onSuccess.accept(result);
+                } else if (t.cancelled) {
+                    setStatusInfo(title + ": отменено");
+                } else if (cause instanceof HttpFailure f && f.status == 401) {
+                    sessionExpired();
+                    return;
+                } else {
+                    String message = cause instanceof HttpFailure f ? f.getMessage()
+                            : cause instanceof OutOfMemoryError ? "Недостаточно памяти" : rootMessage(cause);
+                    setStatus(title + " не выполнена: " + message, false);
+                    notifyUser(title, message, false);
+                }
+                refresh(true);
+            });
         });
     }
 
+    private static final class HttpFailure extends RuntimeException {
+        final int status;
+        HttpFailure(int status) {
+            super(status == 404 ? "Файл не найден на сервере (возможно, удалён из другого клиента)"
+                    : "Ошибка сервера: HTTP " + status);
+            this.status = status;
+        }
+    }
+
+    private void doUpload() {
+        if (!ensureAuth() || transfer != null) return;
+        byte[] key = keyOrWarn();
+        if (key == null) return;
+        String alg = ((String) algorithmBox.getSelectedItem()).toUpperCase();
+        int s = session;
+        JFileChooser fc = new JFileChooser();
+        fc.setDialogTitle("Выберите файл для шифрования и загрузки");
+        if (fc.showOpenDialog(this) != JFileChooser.APPROVE_OPTION || s != session) return;
+        Path path = fc.getSelectedFile().toPath();
+        long size;
+        try {
+            if (!Files.isRegularFile(path) || !Files.isReadable(path)) {
+                throw new IOException("Файл не найден или недоступен для чтения");
+            }
+            size = Files.size(path);
+        } catch (IOException e) {
+            notifyUser("Загрузка", e.getMessage(), false);
+            return;
+        }
+        String name = path.getFileName().toString();
+        HttpRequest.Builder builder = authorized("/api/files")
+                .header("X-Filename", Base64.getUrlEncoder().withoutPadding()
+                        .encodeToString(name.getBytes(StandardCharsets.UTF_8)))
+                .header("X-Algorithm", alg)
+                .header("Content-Type", "application/octet-stream");
+        setStatusInfo("Загрузка «" + name + "»…");
+        Transfer t = begin("Шифрование 0%");
+
+        CompletableFuture<Void> work = CompletableFuture.supplyAsync(() -> {
+            try {
+                Path encrypted = Files.createTempFile("vault-up-", ".vlt");
+                t.temps.add(encrypted);
+                FileCrypto.encryptFile(path, encrypted, alg, key, done -> t.progress("Шифрование", done, size));
+                return encrypted;
+            } catch (Exception e) {
+                throw new CompletionException(e);
+            }
+        }, workers).thenCompose(encrypted -> {
+            try {
+                t.check();
+                long total = Files.size(encrypted);
+                HttpRequest.BodyPublisher body = HttpRequest.BodyPublishers.fromPublisher(
+                        HttpRequest.BodyPublishers.ofInputStream(() -> counting(encrypted, total, t)), total);
+                CompletableFuture<HttpResponse<String>> request =
+                        http.sendAsync(builder.POST(body).build(), HttpResponse.BodyHandlers.ofString());
+                t.request = request;
+                if (t.cancelled) request.cancel(true);
+                return request;
+            } catch (IOException e) {
+                throw new CompletionException(e);
+            }
+        }).thenAccept(r -> {
+            if (r.statusCode() != 201) throw new HttpFailure(r.statusCode());
+        });
+        finish(t, work, "Загрузка", ok -> setStatus("Файл «" + name + "» загружен (зашифрован на клиенте)", true));
+    }
+
+    private static InputStream counting(Path file, long total, Transfer t) {
+        try {
+            return new FilterInputStream(Files.newInputStream(file)) {
+                long sent;
+                @Override public int read(byte[] b, int off, int len) throws IOException {
+                    t.check();
+                    int n = super.read(b, off, len);
+                    if (n > 0) t.progress("Отправка", sent += n, total);
+                    return n;
+                }
+            };
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
     private void doDownload() {
-        if (!ensureAuth()) return;
+        if (!ensureAuth() || transfer != null) return;
         String id = selectedId();
         if (id == null) return;
-        int row = table.getSelectedRow();
-        String originalName = String.valueOf(tableModel.getValueAt(row, 1));
+        String originalName = String.valueOf(tableModel.getValueAt(table.getSelectedRow(), 1));
+        byte[] key = keyOrWarn();
+        if (key == null) return;
+        int s = session;
 
-        setStatusInfo("Скачивание и расшифрование…");
-        HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl() + "/api/files/" + id))
-                .header("Authorization", "Bearer " + token)
-                .GET()
-                .build();
+        // место сохранения выбирается до начала передачи
+        JFileChooser fc = new JFileChooser();
+        fc.setDialogTitle("Сохранить расшифрованный файл");
+        fc.setSelectedFile(new java.io.File(originalName));
+        if (fc.showSaveDialog(this) != JFileChooser.APPROVE_OPTION || s != session) return;
+        Path target = fc.getSelectedFile().toPath().toAbsolutePath();
+        if (Files.isDirectory(target)) {
+            notifyUser("Скачивание", "Выбрана папка, а не файл", false);
+            return;
+        }
+        if (Files.exists(target) && !confirm("Файл уже существует. Заменить?")) return;
 
-        http.sendAsync(req, HttpResponse.BodyHandlers.ofByteArray())
-                .thenAccept(r -> {
-                    if (r.statusCode() != 200) {
-                        setStatus("Скачивание не удалось: HTTP " + r.statusCode(), false);
-                        return;
+        setStatusInfo("Скачивание «" + originalName + "»…");
+        Transfer t = begin("Скачивание 0%");
+        CompletableFuture<HttpResponse<InputStream>> request = http.sendAsync(
+                authorized("/api/files/" + id).GET().build(), HttpResponse.BodyHandlers.ofInputStream());
+        t.request = request;
+
+        CompletableFuture<Void> work = request.thenAcceptAsync(r -> {
+            t.response = r.body();
+            if (r.statusCode() != 200) throw new HttpFailure(r.statusCode());
+            try {
+                long total = r.headers().firstValueAsLong("Content-Length").orElse(-1);
+                Path encrypted = Files.createTempFile("vault-down-", ".vlt");
+                t.temps.add(encrypted);
+                long received = 0;
+                try (InputStream in = r.body(); OutputStream out = Files.newOutputStream(encrypted)) {
+                    byte[] buf = new byte[64 * 1024];
+                    for (int n; (n = in.read(buf)) != -1; ) {
+                        out.write(buf, 0, n);
+                        t.progress("Скачивание", received += n, total);
                     }
-                    try {
-                        byte[] plain = FileCrypto.decrypt(r.body(), parseKey());
-                        SwingUtilities.invokeLater(() -> {
-                            JFileChooser fc = new JFileChooser();
-                            fc.setDialogTitle("Сохранить расшифрованный файл");
-                            fc.setSelectedFile(new java.io.File(originalName));
-                            if (fc.showSaveDialog(this) == JFileChooser.APPROVE_OPTION) {
-                                try {
-                                    Files.write(fc.getSelectedFile().toPath(), plain);
-                                    setStatus("Файл расшифрован и сохранён: " + fc.getSelectedFile().getName(), true);
-                                    notifyUser("Готово", "Файл успешно расшифрован и сохранён.", true);
-                                } catch (Exception ex) {
-                                    setStatus("Ошибка записи: " + ex.getMessage(), false);
-                                    notifyUser("Ошибка записи", ex.getMessage(), false);
-                                }
-                            } else {
-                                setStatusInfo("Сохранение отменено");
-                            }
-                        });
-                    } catch (Exception ex) {
-                        setStatus("Ошибка расшифрования: " + ex.getMessage(), false);
-                        notifyUser("Ошибка расшифрования",
-                                ex.getMessage() + "\n\nПроверьте, что ключ и алгоритм те же, что при загрузке.", false);
-                    }
-                })
-                .exceptionally(ex -> {
-                    setStatus("Сеть: " + rootMessage(ex), false);
-                    return null;
-                });
+                }
+                t.check();
+                if (received != total) throw new IOException("Соединение прервано, файл получен не полностью");
+                // расшифрованные данные появляются под нужным именем только целиком
+                Path plain = Files.createTempFile(target.getParent(), "vault-", ".part");
+                t.temps.add(plain);
+                long size = Files.size(encrypted);
+                FileCrypto.decryptFile(encrypted, plain, key, done -> t.progress("Расшифрование", done, size));
+                t.check();
+                Files.move(plain, target, StandardCopyOption.REPLACE_EXISTING);
+            } catch (SecurityException e) {
+                throw new CompletionException(new SecurityException(e.getMessage()
+                        + "\n\nПроверьте, что ключ тот же, что при загрузке."));
+            } catch (Exception e) {
+                throw new CompletionException(e);
+            }
+        }, workers);
+        finish(t, work, "Скачивание", ok -> {
+            setStatus("Файл расшифрован и сохранён: " + target.getFileName(), true);
+            notifyUser("Готово", "Файл успешно расшифрован и сохранён.", true);
+        });
     }
 
     private void doDelete() {
         if (!ensureAuth()) return;
         String id = selectedId();
         if (id == null) return;
-        int yes = JOptionPane.showConfirmDialog(this,
-                "Удалить выбранный файл с сервера безвозвратно?",
-                "Подтверждение удаления",
-                JOptionPane.YES_NO_OPTION,
-                JOptionPane.WARNING_MESSAGE);
-        if (yes != JOptionPane.YES_OPTION) return;
+        int s = session;
+        if (!confirm("Удалить выбранный файл с сервера безвозвратно?") || s != session) return;
 
         setStatusInfo("Удаление…");
-        HttpRequest req = HttpRequest.newBuilder(URI.create(baseUrl() + "/api/files/" + id))
-                .header("Authorization", "Bearer " + token)
-                .DELETE()
-                .build();
-        http.sendAsync(req, HttpResponse.BodyHandlers.ofString())
-                .thenAccept(r -> {
-                    if (r.statusCode() == 200) {
-                        setStatus("Файл удалён", true);
-                        doRefresh();
-                    } else {
-                        setStatus("Ошибка удаления: HTTP " + r.statusCode(), false);
-                    }
-                })
-                .exceptionally(ex -> {
-                    setStatus("Сеть: " + rootMessage(ex), false);
-                    return null;
-                });
+        http.sendAsync(authorized("/api/files/" + id).timeout(Duration.ofSeconds(15)).DELETE().build(),
+                        HttpResponse.BodyHandlers.ofString())
+                .whenComplete((r, ex) -> SwingUtilities.invokeLater(() -> {
+                    if (s != session) return;
+                    if (ex != null) setStatus("Сеть: " + rootMessage(ex), false);
+                    else if (r.statusCode() == 401) sessionExpired();
+                    else if (r.statusCode() == 200) setStatus("Файл удалён", true);
+                    else setStatus(new HttpFailure(r.statusCode()).getMessage(), false);
+                    refresh(true);
+                }));
     }
 
     private String selectedId() {
@@ -563,27 +812,36 @@ public final class VaultClient extends JFrame {
 
     private boolean ensureAuth() {
         if (token == null || token.isBlank()) {
-            notifyUser("Авторизация", "Сессия не активна. Войдите снова.", false);
-            SwingUtilities.invokeLater(this::doLogout);
+            doLogout("Сессия не активна. Войдите снова.", true);
             return false;
         }
         return true;
     }
 
-    private byte[] parseKey() {
+    private byte[] keyOrWarn() {
         String s = keyField.getText().trim().replaceAll("\\s", "");
         if (!s.matches("(?i)[0-9a-f]{32}")) {
-            throw new IllegalArgumentException(
-                    "Введите ключ из 32 шестнадцатеричных символов (16 байт / 128 бит)");
+            notifyUser("Ключ шифрования",
+                    "Введите ключ из 32 шестнадцатеричных символов (16 байт / 128 бит)", false);
+            return null;
         }
         return HexFormat.of().parseHex(s);
     }
 
     private CompletableFuture<JsonObject> requestJson(String path, String method, JsonObject body) {
-        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(baseUrl() + path))
-                .header("Content-Type", "application/json")
-                .method(method, HttpRequest.BodyPublishers.ofString(body.toString()));
-        return http.sendAsync(b.build(), HttpResponse.BodyHandlers.ofString())
+        HttpRequest request;
+        try {
+            request = HttpRequest.newBuilder(URI.create(baseUrl() + path))
+                    .timeout(Duration.ofSeconds(15))
+                    .header("Content-Type", "application/json")
+                    .method(method, HttpRequest.BodyPublishers.ofString(body.toString()))
+                    .build();
+        } catch (IllegalArgumentException e) {
+            JsonObject err = new JsonObject();
+            err.addProperty("error", "Некорректный адрес сервера");
+            return CompletableFuture.completedFuture(err);
+        }
+        return http.sendAsync(request, HttpResponse.BodyHandlers.ofString())
                 .thenApply(r -> {
                     try {
                         return JsonParser.parseString(r.body()).getAsJsonObject();

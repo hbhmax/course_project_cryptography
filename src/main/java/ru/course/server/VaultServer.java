@@ -22,13 +22,12 @@ public final class VaultServer {
 
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final int PBKDF2_ITERATIONS = 210_000;
-    private static final long MAX_FILE_BYTES = 100L * 1024 * 1024;
 
     private final Path root;
     private final Map<String, User> users = new ConcurrentHashMap<>();
     private final Map<String, String> tokens = new ConcurrentHashMap<>();
-    private final ExecutorService pool =
-            Executors.newFixedThreadPool(Math.max(4, Runtime.getRuntime().availableProcessors()));
+    // пул растёт по нагрузке: медленная передача одного клиента не блокирует остальных
+    private final ExecutorService pool = Executors.newCachedThreadPool();
     private HttpServer server;
 
     private record User(String salt, String hash) {}
@@ -41,7 +40,8 @@ public final class VaultServer {
     public void start(int port) throws Exception {
         Files.createDirectories(root.resolve("users"));
         loadUsers();
-        server = HttpServer.create(new InetSocketAddress(port), 0);
+        server = HttpServer.create(new InetSocketAddress(port), 0); // сначала занять порт
+        cleanupIncomplete();
         server.setExecutor(pool);
         server.createContext("/api/", this::dispatch);
         server.start();
@@ -86,7 +86,10 @@ public final class VaultServer {
             User u = new User(
                     Base64.getEncoder().encodeToString(salt),
                     hash(pass.toCharArray(), salt));
-            users.put(login, u);
+            if (users.putIfAbsent(login, u) != null) {
+                sendJson(x, 409, obj("error", "Логин уже занят"));
+                return;
+            }
             saveUsers();
             Files.createDirectories(userDir(login));
             sendJson(x, 201, obj("message", "Пользователь зарегистрирован"));
@@ -128,7 +131,13 @@ public final class VaultServer {
             Path dir = userDir(login);
             try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir, "*.json")) {
                 for (Path p : ds) {
-                    FileMeta m = GSON.fromJson(Files.readString(p), FileMeta.class);
+                    FileMeta m;
+                    try {
+                        m = GSON.fromJson(Files.readString(p), FileMeta.class);
+                    } catch (NoSuchFileException | JsonParseException e) {
+                        continue; // файл только что удалён другим клиентом или повреждён
+                    }
+                    if (m == null) continue;
                     JsonObject o = GSON.toJsonTree(m).getAsJsonObject();
                     o.addProperty("absoluteDirectory", dir.toAbsolutePath().toString());
                     arr.add(o);
@@ -148,21 +157,34 @@ public final class VaultServer {
                 sendJson(x, 400, obj("error", "Неизвестный алгоритм (ожидается CAMELLIA или RC5)"));
                 return;
             }
-            byte[] data = x.getRequestBody().readAllBytes();
-            if (data.length < 20 || data.length > MAX_FILE_BYTES) {
-                sendJson(x, 413, obj("error", "Размер файла должен быть от 20 байт до 100 МБ"));
+            String declared = x.getRequestHeaders().getFirst("Content-Length");
+            long length = declared == null ? -1 : Long.parseLong(declared);
+            if (length < 20) {
+                sendJson(x, 400, obj("error", "Некорректный пакет файла"));
                 return;
             }
             String id = UUID.randomUUID().toString();
             Path dir = userDir(login);
-            Files.write(dir.resolve(id + ".vlt"), data, StandardOpenOption.CREATE_NEW);
+            Path part = dir.resolve(id + ".part");
+            try {
+                long received;
+                try (OutputStream out = Files.newOutputStream(part, StandardOpenOption.CREATE_NEW)) {
+                    received = x.getRequestBody().transferTo(out);
+                }
+                if (received != length) {
+                    throw new IOException("Загрузка прервана клиентом");
+                }
+                Files.move(part, dir.resolve(id + ".vlt"), StandardCopyOption.ATOMIC_MOVE);
+            } finally {
+                Files.deleteIfExists(part); // недокачанные данные не сохраняются
+            }
             FileMeta meta = new FileMeta(
                     id,
                     Paths.get(name).getFileName().toString(),
                     alg,
-                    data.length,
+                    length,
                     Instant.now().toString());
-            Files.writeString(dir.resolve(id + ".json"), GSON.toJson(meta));
+            writeAtomically(dir.resolve(id + ".json"), GSON.toJson(meta));
             sendJson(x, 201, obj("id", id, "message", "Зашифрованный файл сохранён"));
             return;
         }
@@ -183,17 +205,21 @@ public final class VaultServer {
             }
 
             if (method.equals("GET")) {
-                byte[] bytes = Files.readAllBytes(bin);
-                x.getResponseHeaders().set("Content-Type", "application/octet-stream");
-                x.getResponseHeaders().set("Content-Disposition", "attachment; filename=\"" + id + ".vlt\"");
-                x.sendResponseHeaders(200, bytes.length);
-                x.getResponseBody().write(bytes);
+                try (InputStream in = Files.newInputStream(bin)) {
+                    long size = Files.size(bin);
+                    x.getResponseHeaders().set("Content-Type", "application/octet-stream");
+                    x.getResponseHeaders().set("Content-Disposition", "attachment; filename=\"" + id + ".vlt\"");
+                    x.sendResponseHeaders(200, size);
+                    in.transferTo(x.getResponseBody());
+                } catch (NoSuchFileException e) {
+                    sendJson(x, 404, obj("error", "Файл не найден"));
+                }
                 return;
             }
 
             if (method.equals("DELETE")) {
+                Files.deleteIfExists(metaPath); // сначала убрать из списка
                 Files.deleteIfExists(bin);
-                Files.deleteIfExists(metaPath);
                 sendJson(x, 200, obj("message", "Файл удалён"));
                 return;
             }
@@ -239,7 +265,25 @@ public final class VaultServer {
     private synchronized void saveUsers() throws IOException {
         JsonObject o = new JsonObject();
         users.forEach((k, v) -> o.add(k, GSON.toJsonTree(v)));
-        Files.writeString(root.resolve("users.json"), GSON.toJson(o));
+        writeAtomically(root.resolve("users.json"), GSON.toJson(o));
+    }
+
+    private static void writeAtomically(Path target, String text) throws IOException {
+        Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
+        Files.writeString(tmp, text);
+        Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    /** Удаляет остатки загрузок, прерванных аварийной остановкой сервера. */
+    private void cleanupIncomplete() throws IOException {
+        try (var paths = Files.walk(root.resolve("users"))) {
+            for (Path p : paths.filter(Files::isRegularFile).toList()) {
+                String n = p.getFileName().toString();
+                boolean orphan = n.endsWith(".vlt")
+                        && !Files.exists(p.resolveSibling(n.substring(0, n.length() - 4) + ".json"));
+                if (n.endsWith(".part") || n.endsWith(".tmp") || orphan) Files.delete(p);
+            }
+        }
     }
 
     private static String hash(char[] pass, byte[] salt) {
@@ -257,7 +301,7 @@ public final class VaultServer {
 
     private static JsonObject bodyJson(HttpExchange x) throws IOException {
         return JsonParser.parseString(
-                new String(x.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)
+                new String(x.getRequestBody().readNBytes(64 * 1024), StandardCharsets.UTF_8)
         ).getAsJsonObject();
     }
 
@@ -292,6 +336,9 @@ public final class VaultServer {
 
     private static void sendJson(HttpExchange x, int status, JsonObject o) throws IOException {
         byte[] b = GSON.toJson(o).getBytes(StandardCharsets.UTF_8);
+        if (status >= 400) { // дочитать тело, иначе клиент получит обрыв соединения вместо ответа
+            x.getRequestBody().transferTo(OutputStream.nullOutputStream());
+        }
         x.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
         x.sendResponseHeaders(status, b.length);
         x.getResponseBody().write(b);

@@ -4,11 +4,17 @@ import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.function.LongConsumer;
 
 /**
  * Контейнер шифрованного файла: CBC + PKCS#7, Encrypt-then-MAC (HMAC-SHA-256).
@@ -122,6 +128,138 @@ public final class FileCrypto {
             throw new SecurityException("Некорректное дополнение");
         }
         return Arrays.copyOf(plain, plain.length - pad);
+    }
+
+    /* ===== Потоковая обработка файлов: тот же формат контейнера, память не зависит от размера ===== */
+
+    private static final int CHUNK = 64 * 1024;
+
+    /** Шифрует файл in в контейнер out. progress получает число обработанных байт и может прервать работу исключением. */
+    public static void encryptFile(Path in, Path out, String algorithm, byte[] key, LongConsumer progress) throws Exception {
+        BlockCipher cipher = createCipher(algorithm, key);
+        int bs = cipher.blockSize();
+        byte[] iv = new byte[bs];
+        RANDOM.nextBytes(iv);
+        byte[] algBytes = algorithm.toUpperCase().getBytes(StandardCharsets.US_ASCII);
+        Mac mac = newMac(key);
+        mac.update(algBytes);
+        mac.update(iv);
+
+        try (InputStream is = Files.newInputStream(in);
+             RandomAccessFile os = new RandomAccessFile(out.toFile(), "rw")) {
+            os.setLength(0);
+            os.write(MAGIC);
+            os.write(algBytes.length);
+            os.write(algBytes);
+            os.write(iv.length);
+            os.write(iv);
+            os.write(32);
+            long macOffset = os.getFilePointer();
+            os.write(new byte[32]); // место под MAC, заполняется в конце
+
+            byte[] buf = new byte[CHUNK + bs];
+            byte[] prev = iv;
+            long done = 0;
+            boolean last;
+            do {
+                int n = is.readNBytes(buf, 0, CHUNK);
+                done += n;
+                last = n < CHUNK;
+                if (last) { // дополнение PKCS#7
+                    int pad = bs - (n % bs);
+                    Arrays.fill(buf, n, n + pad, (byte) pad);
+                    n += pad;
+                }
+                for (int off = 0; off < n; off += bs) {
+                    byte[] block = Arrays.copyOfRange(buf, off, off + bs);
+                    for (int i = 0; i < bs; i++) block[i] ^= prev[i];
+                    prev = cipher.encryptBlock(block);
+                    System.arraycopy(prev, 0, buf, off, bs);
+                }
+                mac.update(buf, 0, n);
+                os.write(buf, 0, n);
+                progress.accept(done);
+            } while (!last);
+
+            os.seek(macOffset);
+            os.write(mac.doFinal());
+        }
+    }
+
+    /** Проверяет HMAC всего контейнера и только после этого расшифровывает его в out. */
+    public static void decryptFile(Path in, Path out, byte[] key, LongConsumer progress) throws Exception {
+        String alg;
+        byte[] iv, mac;
+        long bodyOffset, bodyLength;
+        BlockCipher cipher;
+        try (RandomAccessFile f = new RandomAccessFile(in.toFile(), "r")) {
+            byte[] magic = new byte[4];
+            f.readFully(magic);
+            if (!Arrays.equals(magic, MAGIC)) throw new SecurityException("Неизвестный формат файла");
+            int algLen = f.readUnsignedByte();
+            if (algLen < 1 || algLen > 16) throw new SecurityException("Некорректный алгоритм");
+            byte[] algBytes = new byte[algLen];
+            f.readFully(algBytes);
+            alg = new String(algBytes, StandardCharsets.US_ASCII);
+            cipher = createCipher(alg, key);
+            if (f.readUnsignedByte() != cipher.blockSize()) throw new SecurityException("Некорректный IV");
+            iv = new byte[cipher.blockSize()];
+            f.readFully(iv);
+            if (f.readUnsignedByte() != 32) throw new SecurityException("Повреждённый пакет");
+            mac = new byte[32];
+            f.readFully(mac);
+            bodyOffset = f.getFilePointer();
+            bodyLength = f.length() - bodyOffset;
+        }
+        int bs = cipher.blockSize();
+        if (bodyLength <= 0 || bodyLength % bs != 0) throw new SecurityException("Повреждённый пакет");
+
+        byte[] buf = new byte[CHUNK];
+        Mac check = newMac(key);
+        check.update(alg.getBytes(StandardCharsets.US_ASCII));
+        check.update(iv);
+        try (InputStream is = Files.newInputStream(in)) {
+            is.skipNBytes(bodyOffset);
+            for (int n; (n = is.readNBytes(buf, 0, CHUNK)) > 0; ) {
+                check.update(buf, 0, n);
+                progress.accept(0);
+            }
+        }
+        if (!MessageDigest.isEqual(mac, check.doFinal())) {
+            throw new SecurityException("Проверка целостности не пройдена: неверный ключ или файл изменён");
+        }
+
+        try (InputStream is = Files.newInputStream(in); OutputStream os = Files.newOutputStream(out)) {
+            is.skipNBytes(bodyOffset);
+            byte[] prev = iv;
+            long done = 0;
+            for (int n; (n = is.readNBytes(buf, 0, CHUNK)) > 0; ) {
+                for (int off = 0; off < n; off += bs) {
+                    byte[] block = Arrays.copyOfRange(buf, off, off + bs);
+                    byte[] dec = cipher.decryptBlock(block);
+                    for (int i = 0; i < bs; i++) buf[off + i] = (byte) (dec[i] ^ prev[i]);
+                    prev = block;
+                }
+                done += n;
+                int len = n;
+                if (done == bodyLength) { // снять дополнение с последнего блока
+                    int pad = buf[n - 1] & 0xFF;
+                    if (pad < 1 || pad > bs) throw new SecurityException("Некорректное дополнение");
+                    for (int i = n - pad; i < n; i++) {
+                        if ((buf[i] & 0xFF) != pad) throw new SecurityException("Некорректное дополнение");
+                    }
+                    len -= pad;
+                }
+                os.write(buf, 0, len);
+                progress.accept(done);
+            }
+        }
+    }
+
+    private static Mac newMac(byte[] key) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(macKey(key), "HmacSHA256"));
+        return mac;
     }
 
     private static BlockCipher createCipher(String name, byte[] key) {
