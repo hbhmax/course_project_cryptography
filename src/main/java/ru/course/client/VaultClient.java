@@ -20,13 +20,7 @@ import java.util.List;
 import java.util.concurrent.*;
 import java.util.function.Consumer;
 
-/**
- * Графический клиент: экран входа/регистрации → после авторизации хранилище.
- * Сетевые операции асинхронные; шифрование только на клиенте.
- */
 public final class VaultClient extends JFrame {
-
-    // Палитра
     private static final Color C_BG        = Color.decode("#1E1E11");
     private static final Color C_PANEL     = Color.decode("#3D4541");
     private static final Color C_PANEL2    = Color.decode("#3B433F");
@@ -41,21 +35,16 @@ public final class VaultClient extends JFrame {
     private static final Color C_SELECTION = Color.decode("#788C89");
     private static final Color C_BTN_BORDER = Color.decode("#5A6A66");
 
-    private final HttpClient http = HttpClient.newBuilder()
-            .version(HttpClient.Version.HTTP_1_1)
-            .connectTimeout(java.time.Duration.ofSeconds(10))
-            .build();
+    private volatile HttpClient http;
 
     private final CardLayout cards = new CardLayout();
     private final JPanel root = new JPanel(cards);
 
-    // --- login screen fields ---
-    private final JTextField loginServerField = field("http://localhost:8080", 28);
+    private final JTextField loginServerField = field("https://localhost:8080", 28);
     private final JTextField loginField = field("", 20);
     private final JPasswordField passwordField = new JPasswordField(20);
     private final JLabel loginStatus = new JLabel(" ");
 
-    // --- vault screen fields ---
     private final JTextField keyField = field("00112233445566778899AABBCCDDEEFF", 34);
     private final JComboBox<String> algorithmBox = new JComboBox<>(new String[]{"Camellia", "RC5"});
     private final DefaultTableModel tableModel = new DefaultTableModel(
@@ -78,14 +67,14 @@ public final class VaultClient extends JFrame {
         return t;
     });
 
-    private volatile Transfer transfer; // текущая передача (не более одной)
-    private int session;                // меняется при входе и выходе; старые ответы игнорируются
+    private volatile Transfer transfer;
+    private int session;
     private boolean refreshing;
     private boolean connectionLost;
 
     private String token;
     private String currentLogin;
-    private String serverBase = "http://localhost:8080";
+    private String serverBase = "https://localhost:8080";
 
     public VaultClient() {
         super("Защищённое файловое хранилище · вариант 5 (Camellia + RC5)");
@@ -93,7 +82,6 @@ public final class VaultClient extends JFrame {
         addWindowListener(new WindowAdapter() {
             @Override public void windowClosing(WindowEvent e) { doExit(); }
         });
-        // аварийное завершение процесса: убрать временные файлы
         Runtime.getRuntime().addShutdownHook(new Thread(this::abortTransfer));
         setMinimumSize(new Dimension(480, 520));
         setSize(520, 560);
@@ -107,14 +95,11 @@ public final class VaultClient extends JFrame {
         cards.show(root, "login");
     }
 
-    /* ===================== LOGIN SCREEN ===================== */
-
     private JPanel buildLoginScreen() {
         JPanel page = new JPanel(new BorderLayout());
         page.setBackground(C_BG);
         page.setBorder(new EmptyBorder(28, 36, 24, 36));
 
-        // Header
         JPanel header = new JPanel();
         header.setLayout(new BoxLayout(header, BoxLayout.Y_AXIS));
         header.setOpaque(false);
@@ -141,7 +126,6 @@ public final class VaultClient extends JFrame {
         header.add(hint);
         page.add(header, BorderLayout.NORTH);
 
-        // Form card
         JPanel form = card();
         form.setLayout(new GridBagLayout());
         GridBagConstraints gc = new GridBagConstraints();
@@ -162,7 +146,6 @@ public final class VaultClient extends JFrame {
         stylePassword(passwordField);
         gc.gridy = row++; form.add(passwordField, gc);
 
-        // Buttons
         JPanel btns = new JPanel(new GridLayout(1, 2, 12, 0));
         btns.setOpaque(false);
         JButton regBtn = secondaryButton("Регистрация");
@@ -200,14 +183,11 @@ public final class VaultClient extends JFrame {
         return page;
     }
 
-    /* ===================== VAULT SCREEN ===================== */
-
     private JPanel buildVaultScreen() {
         JPanel page = new JPanel(new BorderLayout(0, 10));
         page.setBackground(C_BG);
         page.setBorder(new EmptyBorder(12, 14, 10, 14));
 
-        // Top bar
         JPanel top = new JPanel(new BorderLayout(10, 8));
         top.setOpaque(false);
 
@@ -236,7 +216,6 @@ public final class VaultClient extends JFrame {
         rightTop.add(logoutBtn);
         top.add(rightTop, BorderLayout.EAST);
 
-        // Actions card
         JPanel actions = card();
         actions.setLayout(new GridBagLayout());
         GridBagConstraints ac = new GridBagConstraints();
@@ -274,7 +253,6 @@ public final class VaultClient extends JFrame {
         north.add(actions);
         page.add(north, BorderLayout.NORTH);
 
-        // Table
         styleTable(table);
         table.setRowHeight(28);
         table.getColumnModel().getColumn(0).setPreferredWidth(90);
@@ -291,7 +269,6 @@ public final class VaultClient extends JFrame {
         scroll.setBackground(C_PANEL2);
         page.add(scroll, BorderLayout.CENTER);
 
-        // Footer
         JPanel footer = new JPanel(new BorderLayout());
         footer.setOpaque(false);
         footer.setBorder(new EmptyBorder(6, 2, 0, 2));
@@ -319,10 +296,29 @@ public final class VaultClient extends JFrame {
         return page;
     }
 
-    /* ===================== Auth actions ===================== */
+    private boolean connect() {
+        String url = loginServerField.getText().trim().replaceAll("/$", "");
+        if (!url.startsWith("https://")) {
+            setLoginStatus("Адрес сервера должен начинаться с https://", true, false);
+            return false;
+        }
+        try {
+            http = HttpClient.newBuilder()
+                    .version(HttpClient.Version.HTTP_1_1)
+                    .connectTimeout(Duration.ofSeconds(10))
+                    .sslContext(PinnedTls.context())
+                    .build();
+        } catch (Exception e) {
+            setLoginStatus("Не удалось настроить защищённое соединение", true, false);
+            notifyUser("Защищённое соединение", rootMessage(e), false);
+            return false;
+        }
+        serverBase = url;
+        return true;
+    }
 
     private void doRegister() {
-        serverBase = loginServerField.getText().trim().replaceAll("/$", "");
+        if (!connect()) return;
         JsonObject body = credentials();
         setLoginStatus("Регистрация…", false, false);
         requestJson("/api/register", "POST", body)
@@ -338,13 +334,13 @@ public final class VaultClient extends JFrame {
 
     private void doLogin() {
         if (token != null) return;
-        serverBase = loginServerField.getText().trim().replaceAll("/$", "");
+        if (!connect()) return;
         JsonObject body = credentials();
         String login = loginField.getText().trim();
         setLoginStatus("Вход…", false, false);
         requestJson("/api/login", "POST", body)
                 .thenAccept(o -> SwingUtilities.invokeLater(() -> {
-                    if (token != null) return; // повторное нажатие «Войти»
+                    if (token != null) return;
                     if (o.has("token")) {
                         token = o.get("token").getAsString();
                         currentLogin = login;
@@ -363,7 +359,6 @@ public final class VaultClient extends JFrame {
         tableModel.setRowCount(0);
         userLabel.setText("●  " + currentLogin);
         setLoginStatus(" ", false, false);
-        // enlarge window for vault
         setMinimumSize(new Dimension(1020, 680));
         setSize(1120, 720);
         setLocationRelativeTo(null);
@@ -428,8 +423,6 @@ public final class VaultClient extends JFrame {
         });
     }
 
-    /* ===================== Vault actions ===================== */
-
     private String baseUrl() {
         return serverBase;
     }
@@ -453,7 +446,6 @@ public final class VaultClient extends JFrame {
                 .header("Authorization", "Bearer " + token);
     }
 
-    /** Обновляет список. quiet — фоновое обновление, чтобы видеть изменения из других клиентов. */
     private void refresh(boolean quiet) {
         if (token == null || (quiet && refreshing)) return;
         refreshing = true;
@@ -516,9 +508,6 @@ public final class VaultClient extends JFrame {
         return rows.size();
     }
 
-    /* ===================== Передача файлов ===================== */
-
-    /** Состояние одной загрузки или скачивания: отмена, прогресс, временные файлы. */
     private final class Transfer {
         final int session = VaultClient.this.session;
         final List<Path> temps = new CopyOnWriteArrayList<>();
@@ -594,7 +583,6 @@ public final class VaultClient extends JFrame {
         t.cancel();
     }
 
-    /** Прерывает передачу и ждёт освобождения временных файлов (выход и закрытие окна). */
     private void abortTransfer() {
         Transfer t = transfer;
         if (t == null) return;
@@ -611,7 +599,7 @@ public final class VaultClient extends JFrame {
             t.cleanup();
             t.finished.countDown();
             SwingUtilities.invokeLater(() -> {
-                if (t.session != session) return; // пользователь уже вышел
+                if (t.session != session) return;
                 transfer = null;
                 showProgress(false);
                 Throwable cause = error;
@@ -726,7 +714,6 @@ public final class VaultClient extends JFrame {
         if (key == null) return;
         int s = session;
 
-        // место сохранения выбирается до начала передачи
         JFileChooser fc = new JFileChooser();
         fc.setDialogTitle("Сохранить расшифрованный файл");
         fc.setSelectedFile(new java.io.File(originalName));
@@ -761,7 +748,6 @@ public final class VaultClient extends JFrame {
                 }
                 t.check();
                 if (received != total) throw new IOException("Соединение прервано, файл получен не полностью");
-                // расшифрованные данные появляются под нужным именем только целиком
                 Path plain = Files.createTempFile(target.getParent(), "vault-", ".part");
                 t.temps.add(plain);
                 long size = Files.size(encrypted);
@@ -869,8 +855,6 @@ public final class VaultClient extends JFrame {
         while (c.getCause() != null) c = c.getCause();
         return c.getMessage() != null ? c.getMessage() : c.toString();
     }
-
-    /* ===================== Styling ===================== */
 
     private void applyTheme() {
         UIManager.put("Panel.background", C_BG);

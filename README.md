@@ -2,7 +2,7 @@
 
 Учебный курсовой проект по основам криптографии (оценка «хорошо»).
 
-Собственные реализации **Camellia-128** и **RC5-32/12/16**, REST-сервер и графический Swing-клиент.
+Собственные реализации **Camellia-128** и **RC5-32/12/16**, REST-сервер по HTTPS и графический Swing-клиент.
 
 ## Возможности
 
@@ -30,12 +30,12 @@ mvn clean test package
 
 ### Linux / macOS
 
+Сервер и клиент запускаются в разных терминалах.
+
 ```bash
-# терминал 1 — сервер
 chmod +x run-server.sh run-client.sh
 ./run-server.sh
 
-# терминал 2 — клиент
 ./run-client.sh
 ```
 
@@ -53,6 +53,16 @@ mvn -q dependency:copy-dependencies -DincludeScope=compile
 java -cp "target/classes:target/dependency/*" ru.course.server.VaultServer 8080 vault-data
 java -cp "target/classes:target/dependency/*" ru.course.client.VaultClient
 ```
+
+## HTTPS
+
+При первом запуске сервер создаёт в `vault-data` закрытый ключ `server.p12` и сертификат `server.crt`.
+Клиент доверяет только этому сертификату.
+
+- Клиент и сервер на одном компьютере из папки проекта: настраивать ничего не нужно.
+- Клиент на другом компьютере: скопируйте `vault-data/server.crt` в корень проекта клиента
+  и укажите адрес `https://IP-сервера:8080`.
+- `server.p12` никому не передавайте и не выкладывайте в репозиторий.
 
 ## Использование
 

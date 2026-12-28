@@ -16,12 +16,7 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.function.LongConsumer;
 
-/**
- * Контейнер шифрованного файла: CBC + PKCS#7, Encrypt-then-MAC (HMAC-SHA-256).
- * Формат пакета: MAGIC | algLen | alg | ivLen | iv | macLen | mac | ciphertext
- */
 public final class FileCrypto {
-
     private static final byte[] MAGIC = {'V', 'L', 'T', '1'};
     private static final SecureRandom RANDOM = new SecureRandom();
 
@@ -130,11 +125,8 @@ public final class FileCrypto {
         return Arrays.copyOf(plain, plain.length - pad);
     }
 
-    /* ===== Потоковая обработка файлов: тот же формат контейнера, память не зависит от размера ===== */
-
     private static final int CHUNK = 64 * 1024;
 
-    /** Шифрует файл in в контейнер out. progress получает число обработанных байт и может прервать работу исключением. */
     public static void encryptFile(Path in, Path out, String algorithm, byte[] key, LongConsumer progress) throws Exception {
         BlockCipher cipher = createCipher(algorithm, key);
         int bs = cipher.blockSize();
@@ -155,7 +147,7 @@ public final class FileCrypto {
             os.write(iv);
             os.write(32);
             long macOffset = os.getFilePointer();
-            os.write(new byte[32]); // место под MAC, заполняется в конце
+            os.write(new byte[32]);
 
             byte[] buf = new byte[CHUNK + bs];
             byte[] prev = iv;
@@ -165,7 +157,7 @@ public final class FileCrypto {
                 int n = is.readNBytes(buf, 0, CHUNK);
                 done += n;
                 last = n < CHUNK;
-                if (last) { // дополнение PKCS#7
+                if (last) {
                     int pad = bs - (n % bs);
                     Arrays.fill(buf, n, n + pad, (byte) pad);
                     n += pad;
@@ -186,7 +178,6 @@ public final class FileCrypto {
         }
     }
 
-    /** Проверяет HMAC всего контейнера и только после этого расшифровывает его в out. */
     public static void decryptFile(Path in, Path out, byte[] key, LongConsumer progress) throws Exception {
         String alg;
         byte[] iv, mac;
@@ -242,7 +233,7 @@ public final class FileCrypto {
                 }
                 done += n;
                 int len = n;
-                if (done == bodyLength) { // снять дополнение с последнего блока
+                if (done == bodyLength) {
                     int pad = buf[n - 1] & 0xFF;
                     if (pad < 1 || pad > bs) throw new SecurityException("Некорректное дополнение");
                     for (int i = n - pad; i < n; i++) {

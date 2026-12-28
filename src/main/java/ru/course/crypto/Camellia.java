@@ -2,7 +2,6 @@ package ru.course.crypto;
 
 import java.math.BigInteger;
 
-/** Camellia-128: 128-битный блок, 128-битный ключ, 18 раундов. Реализация по RFC 3713. */
 public final class Camellia implements BlockCipher {
     private static final int[] S1 = {
 112,130,44,236,179,39,192,229,228,133,87,53,234,12,174,65,35,239,107,147,69,25,165,33,237,14,79,78,29,101,146,189,
@@ -33,7 +32,6 @@ public final class Camellia implements BlockCipher {
         long[] p77=pair(kl,77); ke3=p77[0]; ke4=p77[1];
         setPair(12,kl,94); setPair(14,ka,94); setPair(16,kl,111);
         long[] p111=pair(ka,111); kw3=p111[0]; kw4=p111[1];
-        // k[0..17] are k1..k18; RFC 3713's k10 is low half of KL<<<60.
         k[9]=half(kl,60,true); k[10]=half(ka,60); k[11]=half(ka,60,true);
     }
     private static BigInteger unsigned(long x){byte[] b=new byte[9];for(int i=0;i<8;i++)b[8-i]=(byte)(x >>> (8*i));return new BigInteger(b);}

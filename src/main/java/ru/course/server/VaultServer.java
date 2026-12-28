@@ -14,19 +14,13 @@ import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
 
-/**
- * Асинхронный REST-сервер защищённого файлового хранилища.
- * Хранит только зашифрованные пакеты; пароли — в виде PBKDF2-хеша.
- */
 public final class VaultServer {
-
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final int PBKDF2_ITERATIONS = 210_000;
 
     private final Path root;
     private final Map<String, User> users = new ConcurrentHashMap<>();
     private final Map<String, String> tokens = new ConcurrentHashMap<>();
-    // пул растёт по нагрузке: медленная передача одного клиента не блокирует остальных
     private final ExecutorService pool = Executors.newCachedThreadPool();
     private HttpServer server;
 
@@ -40,12 +34,14 @@ public final class VaultServer {
     public void start(int port) throws Exception {
         Files.createDirectories(root.resolve("users"));
         loadUsers();
-        server = HttpServer.create(new InetSocketAddress(port), 0); // сначала занять порт
+        HttpsServer https = HttpsServer.create(new InetSocketAddress(port), 0);
+        https.setHttpsConfigurator(new HttpsConfigurator(TlsSetup.load(root)));
+        server = https;
         cleanupIncomplete();
         server.setExecutor(pool);
         server.createContext("/api/", this::dispatch);
         server.start();
-        System.out.println("Vault server listening on http://localhost:" + port);
+        System.out.println("Vault server listening on https://localhost:" + port);
         System.out.println("Data directory: " + root);
     }
 
@@ -68,7 +64,6 @@ public final class VaultServer {
         String method = x.getRequestMethod();
         String path = x.getRequestURI().getPath();
 
-        // --- registration ---
         if (path.equals("/api/register") && method.equals("POST")) {
             JsonObject j = bodyJson(x);
             String login = required(j, "login");
@@ -96,7 +91,6 @@ public final class VaultServer {
             return;
         }
 
-        // --- login ---
         if (path.equals("/api/login") && method.equals("POST")) {
             JsonObject j = bodyJson(x);
             String login = required(j, "login");
@@ -118,14 +112,12 @@ public final class VaultServer {
             return;
         }
 
-        // --- authenticated endpoints ---
         String login = authenticated(x);
         if (login == null) {
             sendJson(x, 401, obj("error", "Требуется действительный токен авторизации"));
             return;
         }
 
-        // list files
         if (path.equals("/api/files") && method.equals("GET")) {
             JsonArray arr = new JsonArray();
             Path dir = userDir(login);
@@ -135,7 +127,7 @@ public final class VaultServer {
                     try {
                         m = GSON.fromJson(Files.readString(p), FileMeta.class);
                     } catch (NoSuchFileException | JsonParseException e) {
-                        continue; // файл только что удалён другим клиентом или повреждён
+                        continue;
                     }
                     if (m == null) continue;
                     JsonObject o = GSON.toJsonTree(m).getAsJsonObject();
@@ -147,7 +139,6 @@ public final class VaultServer {
             return;
         }
 
-        // upload
         if (path.equals("/api/files") && method.equals("POST")) {
             String name = new String(
                     Base64.getUrlDecoder().decode(requiredHeader(x, "X-Filename")),
@@ -176,7 +167,7 @@ public final class VaultServer {
                 }
                 Files.move(part, dir.resolve(id + ".vlt"), StandardCopyOption.ATOMIC_MOVE);
             } finally {
-                Files.deleteIfExists(part); // недокачанные данные не сохраняются
+                Files.deleteIfExists(part);
             }
             FileMeta meta = new FileMeta(
                     id,
@@ -189,7 +180,6 @@ public final class VaultServer {
             return;
         }
 
-        // download / delete by id
         if (path.startsWith("/api/files/")) {
             String id = path.substring("/api/files/".length());
             if (!id.matches("[0-9a-fA-F-]{36}")) {
@@ -218,7 +208,7 @@ public final class VaultServer {
             }
 
             if (method.equals("DELETE")) {
-                Files.deleteIfExists(metaPath); // сначала убрать из списка
+                Files.deleteIfExists(metaPath);
                 Files.deleteIfExists(bin);
                 sendJson(x, 200, obj("message", "Файл удалён"));
                 return;
@@ -274,7 +264,6 @@ public final class VaultServer {
         Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     }
 
-    /** Удаляет остатки загрузок, прерванных аварийной остановкой сервера. */
     private void cleanupIncomplete() throws IOException {
         try (var paths = Files.walk(root.resolve("users"))) {
             for (Path p : paths.filter(Files::isRegularFile).toList()) {
@@ -336,7 +325,7 @@ public final class VaultServer {
 
     private static void sendJson(HttpExchange x, int status, JsonObject o) throws IOException {
         byte[] b = GSON.toJson(o).getBytes(StandardCharsets.UTF_8);
-        if (status >= 400) { // дочитать тело, иначе клиент получит обрыв соединения вместо ответа
+        if (status >= 400) {
             x.getRequestBody().transferTo(OutputStream.nullOutputStream());
         }
         x.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
